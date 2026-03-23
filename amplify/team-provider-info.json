@@ -1,0 +1,20 @@
+{
+  "dev": {
+    "awscloudformation": {
+      "AuthRoleName": "amplify-smartsentry-dev-ad9b5-authRole",
+      "UnauthRoleArn": "arn:aws:iam::361769579999:role/amplify-smartsentry-dev-ad9b5-unauthRole",
+      "AuthRoleArn": "arn:aws:iam::361769579999:role/amplify-smartsentry-dev-ad9b5-authRole",
+      "Region": "us-east-1",
+      "DeploymentBucketName": "amplify-smartsentry-dev-ad9b5-deployment",
+      "UnauthRoleName": "amplify-smartsentry-dev-ad9b5-unauthRole",
+      "StackName": "amplify-smartsentry-dev-ad9b5",
+      "StackId": "arn:aws:cloudformation:us-east-1:361769579999:stack/amplify-smartsentry-dev-ad9b5/e4529ce0-2565-11f1-98bc-122d36348c2f",
+      "AmplifyAppId": "d69mnpk3klg96"
+    },
+    "categories": {
+      "auth": {
+        "smartsentry12565032": {}
+      }
+    }
+  }
+}
