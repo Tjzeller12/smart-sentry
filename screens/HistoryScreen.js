@@ -37,7 +37,7 @@ const HistoryScreen = () => {
       // 3. Scan the events table (Warning: in a heavy production scenario, use Query on a sorted index)
       const params = {
         TableName: 'SmartSentryEvents',
-        Limit: 50, // Limit results for UI performance
+        Limit: 10, // Limit results for UI performance and to display last 10 alarm events
       };
 
       const command = new ScanCommand(params);
