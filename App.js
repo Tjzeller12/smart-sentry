@@ -10,6 +10,26 @@
 // This MUST execute before ANY other imports (especially aws-amplify)
 import 'react-native-get-random-values';
 
+// Paho MQTT (used by Amplify PubSub) writes to localStorage during connect.
+// React Native has no localStorage, so Paho fails silently and never joins IoT.
+if (typeof global.localStorage === 'undefined') {
+  const memoryStore = {};
+  global.localStorage = {
+    setItem: (key, value) => {
+      memoryStore[key] = String(value);
+    },
+    getItem: (key) => (Object.prototype.hasOwnProperty.call(memoryStore, key) ? memoryStore[key] : null),
+    removeItem: (key) => {
+      delete memoryStore[key];
+    },
+    clear: () => {
+      Object.keys(memoryStore).forEach((key) => {
+        delete memoryStore[key];
+      });
+    },
+  };
+}
+
 import { withAuthenticator } from '@aws-amplify/ui-react-native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { DarkTheme, NavigationContainer } from '@react-navigation/native';

@@ -44,12 +44,12 @@ const HistoryScreen = () => {
       const response = await ddbClient.send(command);
 
       // 4. Map the raw DynamoDB response values into a clean JS array
-      // Assuming typical schema: { eventId: { S: '...' }, timestamp: { N: '...' }, confidenceScore: { N: '...' } }
+      // Table key is deviceId (S) + timestamp (N, Unix seconds); confidenceScore is a 0-1 fraction
       if (response.Items) {
         const parsedItems = response.Items.map(item => ({
-          id: item.eventId?.S || Math.random().toString(),
-          timestamp: item.timestamp?.N ? parseInt(item.timestamp.N, 10) : Date.now(),
-          confidenceScore: item.confidenceScore?.N ? parseFloat(item.confidenceScore.N).toFixed(2) : 'N/A',
+          id: `${item.deviceId?.S}-${item.timestamp?.N}`,
+          timestamp: item.timestamp?.N ? parseInt(item.timestamp.N, 10) * 1000 : Date.now(),
+          confidenceScore: item.confidenceScore?.N ? (parseFloat(item.confidenceScore.N) * 100).toFixed(0) : 'N/A',
         }));
         
         // Sort chronologically (newest first)

@@ -6,9 +6,11 @@
  * Subscribes to the ESP32 AWS IoT Device Shadow to display Online/Offline hardware status.
  */
 
-import { PubSub } from '@aws-amplify/pubsub'; // Amplify v6 PubSub API
+import { CONNECTION_STATE_CHANGE, ConnectionState, PubSub } from '@aws-amplify/pubsub';
+import { fetchAuthSession } from 'aws-amplify/auth';
+import { Hub } from 'aws-amplify/utils';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Animated, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 
 const pubsub = new PubSub({
   region: process.env.EXPO_PUBLIC_AWS_REGION,
@@ -17,13 +19,19 @@ const pubsub = new PubSub({
 
 const DashboardScreen = () => {
   const [isReady, setIsReady] = useState(false);
-  const [deviceStatus, setDeviceStatus] = useState('Checking...');
+  const [mqttState, setMqttState] = useState(ConnectionState.Disconnected);
+  const mqttStateRef = useRef(ConnectionState.Disconnected);
+  const [deviceStatus, setDeviceStatus] = useState('Unknown');
   const [recentAlert, setRecentAlert] = useState(null);
   
   // UI Control states
   const [isArmed, setIsArmed] = useState(true);
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [soundProfilesEnabled, setSoundProfilesEnabled] = useState(false);
+  const [showDebug, setShowDebug] = useState(false);
+  const [identityId, setIdentityId] = useState('');
+  const [lastPublish, setLastPublish] = useState('none');
+  const [lastShadow, setLastShadow] = useState('none');
   
   // Animation value for the flashing red banner
   const flashAnim = useRef(new Animated.Value(0)).current;
@@ -42,8 +50,24 @@ const DashboardScreen = () => {
     let alertSub;
     let shadowSub;
 
+    const hubListener = Hub.listen('pubsub', ({ payload }) => {
+      if (payload.event === CONNECTION_STATE_CHANGE) {
+        const nextState = payload.data.connectionState;
+        console.log('MQTT connection state:', nextState);
+        mqttStateRef.current = nextState;
+        setMqttState(nextState);
+      }
+    });
+
     const setupSubscriptions = async () => {
       try {
+        const session = await fetchAuthSession();
+        if (!session.credentials) {
+          throw new Error('No Cognito credentials yet. Sign out and sign back in.');
+        }
+        console.log('MQTT using identity:', session.identityId);
+        setIdentityId(session.identityId || '');
+
         // 1. Subscribe to Real-Time Alerts topic ('sentry/alerts')
         alertSub = pubsub.subscribe({ topics: 'sentry/alerts' }).subscribe({
           next: (payload) => {
@@ -53,36 +77,53 @@ const DashboardScreen = () => {
             const alertData = payload?.value || payload?.data || payload || {};
             setRecentAlert(alertData);
             triggerFlash();
-
-            // When a gunshot hits the cloud, pop an alert on the app screen instantly
-            if (alertData.alertType === 'Gunshot' || alertData.message === 'Gunshot') {
-              Alert.alert(
-                "CRITICAL ALERT ⚠️", 
-                `Gunshot detected! Confidence: ${(alertData.confidenceScore || 1) * 100}%`
-              );
-            }
           },
           error: (error) => console.error('Alert Subscription Error:', error),
         });
 
-        // 2. Subscribe to Device Shadow (Assuming standard AWS IoT shadow topics)
-        // Topic: $aws/things/SmartSentry_ESP32/shadow/update/accepted
-        const shadowTopic = '$aws/things/SmartSentry_ESP32/shadow/update/accepted';
-        shadowSub = pubsub.subscribe({ topics: shadowTopic }).subscribe({
-          next: (payload) => {
-            console.log('Shadow state updated:', payload);
-            // Assuming the payload contains a state.reported.status indicating "Online" / "Offline"
-            const data = payload?.value || payload?.data || payload || {};
-            if (data?.state?.reported?.status) {
-              setDeviceStatus(data.state.reported.status);
-            }
-          },
+        const applyShadow = (payload) => {
+          console.log('Shadow payload:', payload);
+          const data = payload?.value || payload?.data || payload || {};
+          const reported = data?.state?.reported || {};
+          const desired = data?.state?.desired || {};
+          setLastShadow(JSON.stringify({ desired, reported }, null, 2));
+
+          if (reported.status) {
+            setDeviceStatus(reported.status);
+          }
+
+          // Only keys in this message's desired state may move a switch.
+          // A device report does not include desired, and must not flip the controls back.
+          if (typeof desired.systemArmed === 'boolean') {
+            setIsArmed(desired.systemArmed);
+          }
+          if (typeof desired.pushNotifications === 'boolean') {
+            setNotificationsEnabled(desired.pushNotifications);
+          }
+          if (typeof desired.soundProfiles === 'boolean') {
+            setSoundProfilesEnabled(desired.soundProfiles);
+          }
+        };
+
+        const shadowTopics = [
+          '$aws/things/SmartSentry_ESP32/shadow/update/accepted',
+          '$aws/things/SmartSentry_ESP32/shadow/get/accepted',
+        ];
+        shadowSub = pubsub.subscribe({ topics: shadowTopics }).subscribe({
+          next: applyShadow,
           error: (error) => console.error('Shadow Subscription Error:', error),
+        });
+
+        await pubsub.publish({
+          topics: '$aws/things/SmartSentry_ESP32/shadow/get',
+          message: {},
         });
 
         setIsReady(true);
       } catch (err) {
         console.error('Failed to setup subscriptions:', err);
+        Alert.alert('Connection Error', 'Could not connect. Sign out and sign back in.');
+        setIsReady(true);
       }
     };
 
@@ -91,6 +132,7 @@ const DashboardScreen = () => {
     // Cleanup function runs on unmount to prevent memory leaks and dangling WebSockets
     return () => {
       console.log('Tearing down MQTT subscriptions');
+      hubListener();
       if (alertSub) alertSub.unsubscribe();
       if (shadowSub) shadowSub.unsubscribe();
     };
@@ -127,8 +169,12 @@ const DashboardScreen = () => {
     };
 
     try {
+      if (mqttStateRef.current !== ConnectionState.Connected && mqttStateRef.current !== ConnectionState.ConnectedPendingKeepAlive) {
+        throw new Error('Not connected. Wait until the status says Connected, then try again.');
+      }
       // Blast the desired state up to the cloud (Amplify v6 Syntax)
       await pubsub.publish({ topics: shadowTopic, message: shadowPayload });
+      setLastPublish(`${key}=${String(newValue)}`);
       console.log('✅ Shadow Publish Success! Sent:', shadowPayload);
     } catch (error) {
       console.error('❌ Shadow Publish Failed:', error);
@@ -142,31 +188,46 @@ const DashboardScreen = () => {
   const toggleNotifications = (val) => updateCloudSetting('pushNotifications', val, setNotificationsEnabled);
   const toggleSoundProfiles = (val) => updateCloudSetting('soundProfiles', val, setSoundProfilesEnabled);
 
+  const appConnected = mqttState === ConnectionState.Connected || mqttState === ConnectionState.ConnectedPendingKeepAlive;
+  const hardwareLabel = deviceStatus.toLowerCase() === 'online'
+    ? 'Online'
+    : deviceStatus.toLowerCase() === 'offline'
+      ? 'Offline'
+      : 'Status unknown';
+
   return (
-    <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
-      {/* Real-time Flashing Alert Banner */}
-      <Animated.View style={[styles.alertBanner, { backgroundColor: bannerBackgroundColor }]}>
-        <Text style={styles.alertText}>
-          {recentAlert ? `⚠️ ALERT INTRUSION DETECTED: ${recentAlert.message || 'Unknown Object'}` : 'SYSTEM SECURE'}
-        </Text>
-      </Animated.View>
+    <ScrollView
+      style={styles.container}
+      contentContainerStyle={styles.scrollContent}
+      showsVerticalScrollIndicator
+    >
+      <Pressable onPress={() => setRecentAlert(null)}>
+        <Animated.View style={[styles.alertBanner, { backgroundColor: bannerBackgroundColor }]}>
+          <Text style={styles.alertText}>
+            {recentAlert ? `⚠️ ALERT INTRUSION DETECTED: ${recentAlert.message || 'Unknown Object'}` : 'SYSTEM SECURE'}
+          </Text>
+          {recentAlert ? <Text style={styles.dismissText}>Tap to dismiss</Text> : null}
+        </Animated.View>
+      </Pressable>
 
-      {/* Hardware Status Display */}
       <View style={styles.statusContainer}>
-        <Text style={styles.label}>ESP32 Hardware Status</Text>
-        <View style={styles.statusBadge}>
-          {/* Green dot for online, Red for offline */}
-          <View style={[
-            styles.statusDot, 
-            { backgroundColor: deviceStatus.toLowerCase() === 'online' ? '#00ffcc' : '#ff0033' }
-          ]} />
-          <Text style={styles.statusText}>{deviceStatus}</Text>
+        <View style={styles.statusRow}>
+          <View style={[styles.statusDot, { backgroundColor: appConnected ? '#00ffcc' : '#ffb020' }]} />
+          <View>
+            <Text style={styles.label}>Connection</Text>
+            <Text style={styles.statusText}>{appConnected ? 'Connected' : 'Not connected'}</Text>
+          </View>
         </View>
-      </View>
-
-      <View style={styles.infoBox}>
-        <Text style={styles.infoTitle}>Sentry Active</Text>
-        <Text style={styles.infoDesc}>Monitoring zones via ESP32 sensor cluster. WebSocket connections alive.</Text>
+        <View style={styles.statusRow}>
+          <View style={[
+            styles.statusDot,
+            { backgroundColor: hardwareLabel === 'Online' ? '#00ffcc' : hardwareLabel === 'Offline' ? '#ff0033' : '#666' }
+          ]} />
+          <View>
+            <Text style={styles.label}>Device</Text>
+            <Text style={styles.statusText}>{hardwareLabel}</Text>
+          </View>
+        </View>
       </View>
 
       {/* Control Panel */}
@@ -203,6 +264,20 @@ const DashboardScreen = () => {
           />
         </View>
       </View>
+
+      <Pressable style={styles.debugToggle} onPress={() => setShowDebug((open) => !open)}>
+        <Text style={styles.debugToggleText}>{showDebug ? 'Hide debug' : 'Debug'}</Text>
+      </Pressable>
+      {showDebug ? (
+        <View style={styles.debugBox}>
+          <Text style={styles.debugLine}>MQTT: {mqttState}</Text>
+          <Text style={styles.debugLine}>Identity: {identityId || 'none'}</Text>
+          <Text style={styles.debugLine}>Last publish: {lastPublish}</Text>
+          <Text style={styles.debugLine}>Device raw: {deviceStatus}</Text>
+          <Text style={styles.debugLine}>Last shadow:</Text>
+          <Text style={styles.debugJson}>{lastShadow}</Text>
+        </View>
+      ) : null}
     </ScrollView>
   );
 };
@@ -214,7 +289,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: 20,
-    paddingBottom: 40,
+    paddingBottom: 120,
   },
   centerElements: {
     justifyContent: 'center',
@@ -239,6 +314,12 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: 'bold',
     fontFamily: 'monospace',
+    textAlign: 'center',
+  },
+  dismissText: {
+    color: '#aaa',
+    fontSize: 12,
+    marginTop: 8,
   },
   statusContainer: {
     backgroundColor: '#141414',
@@ -246,16 +327,17 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     borderColor: '#222',
+    gap: 18,
+  },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
   },
   label: {
     color: '#888',
-    fontSize: 14,
-    marginBottom: 10,
+    fontSize: 13,
+    marginBottom: 4,
     textTransform: 'uppercase',
-  },
-  statusBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
   },
   statusDot: {
     width: 12,
@@ -267,24 +349,6 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 24,
     fontWeight: '600',
-  },
-  infoBox: {
-    marginTop: 30,
-    padding: 20,
-    borderLeftWidth: 4,
-    borderLeftColor: '#00ffcc',
-    backgroundColor: '#0f1a1a', // slight cyan tint
-  },
-  infoTitle: {
-    color: '#00ffcc',
-    fontSize: 18,
-    fontWeight: 'bold',
-    marginBottom: 8,
-  },
-  infoDesc: {
-    color: '#aaa',
-    fontSize: 14,
-    lineHeight: 20,
   },
   controlPanel: {
     marginTop: 30,
@@ -310,7 +374,35 @@ const styles = StyleSheet.create({
     color: '#fff',
     fontSize: 16,
     fontWeight: '500',
-  }
+  },
+  debugToggle: {
+    marginTop: 24,
+    alignSelf: 'flex-start',
+    paddingVertical: 8,
+  },
+  debugToggleText: {
+    color: '#666',
+    fontSize: 13,
+  },
+  debugBox: {
+    marginTop: 8,
+    padding: 12,
+    borderRadius: 8,
+    backgroundColor: '#101010',
+    borderWidth: 1,
+    borderColor: '#222',
+  },
+  debugLine: {
+    color: '#8d8d8d',
+    fontSize: 12,
+    fontFamily: 'monospace',
+    marginBottom: 6,
+  },
+  debugJson: {
+    color: '#8d8d8d',
+    fontSize: 11,
+    fontFamily: 'monospace',
+  },
 });
 
 export default DashboardScreen;
