@@ -1,0 +1,14 @@
+{
+  "aps": {
+    "alert": {
+      "title": "Glass breaking detected",
+      "body": "97% confidence · 96 dB · 40° left"
+    },
+    "sound": "default"
+  },
+  "body": {
+    "alertType": "GlassBreaking",
+    "timestamp": 1794700000,
+    "deviceId": "SmartSentry_ESP32"
+  }
+}

@@ -65,3 +65,10 @@ amplifytools.xcconfig
 #amplify-do-not-edit-end
 
 /.env
+
+# Firebase service account key (a secret): upload it to Expo, never commit it
+*-firebase-adminsdk-*.json
+
+# Firebase Android config: not a secret, but it holds an API key and this
+# repo is public. Download it again from the Firebase console if it is missing.
+/google-services.json

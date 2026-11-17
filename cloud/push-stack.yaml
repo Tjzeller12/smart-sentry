@@ -1,0 +1,227 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Smart Sentry push notifications. Sends every alert the board publishes to
+  each registered phone, and marks the board Offline in its shadow when it
+  drops off AWS IoT. Deploy with cloud/deploy.sh.
+
+Parameters:
+  ThingName:
+    Type: String
+    Default: SmartSentry_ESP32
+    Description: The board's IoT Thing name, which is also its MQTT client ID.
+  AlertTopic:
+    Type: String
+    Default: sentry/alerts
+    Description: The MQTT topic the board publishes alerts to.
+  AppAuthRoleName:
+    Type: String
+    Description: >-
+      Name of the IAM role signed-in app users get from the Cognito identity
+      pool (AuthRoleName in amplify/team-provider-info.json).
+  ExpoAccessToken:
+    Type: String
+    Default: ''
+    NoEcho: true
+    Description: Only if "enhanced security for push notifications" is on in the Expo project.
+
+Resources:
+  # One row per phone that wants alerts. The app writes its own row
+  # (lib/push.js); the alert Lambda reads them all.
+  PushTokensTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: SmartSentryPushTokens
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: identityId
+          AttributeType: S
+        - AttributeName: token
+          AttributeType: S
+      KeySchema:
+        - AttributeName: identityId
+          KeyType: HASH
+        - AttributeName: token
+          KeyType: RANGE
+
+  # Lets a signed-in user add and remove rows under their own Cognito
+  # identity ID, and nobody else's.
+  AppPushTokensAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: SmartSentry_App_PushTokens_Access
+      Roles:
+        - !Ref AppAuthRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - dynamodb:PutItem
+              - dynamodb:DeleteItem
+              - dynamodb:Query
+            Resource: !GetAtt PushTokensTable.Arn
+            Condition:
+              ForAllValues:StringEquals:
+                dynamodb:LeadingKeys:
+                  - '${cognito-identity.amazonaws.com:sub}'
+
+  # ── Alert -> push ──────────────────────────────────────────────
+  AlertPushLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /smart-sentry/alert-push
+      RetentionInDays: 30
+
+  AlertPushRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: alert-push
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt AlertPushLogGroup.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:Scan
+                  - dynamodb:DeleteItem
+                Resource: !GetAtt PushTokensTable.Arn
+
+  AlertPushFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Sends each Smart Sentry alert to every registered phone
+      Runtime: nodejs22.x
+      Handler: index.alertHandler
+      Code: lambda/
+      Role: !GetAtt AlertPushRole.Arn
+      Timeout: 20
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref AlertPushLogGroup
+      Environment:
+        Variables:
+          TOKENS_TABLE: !Ref PushTokensTable
+          EXPO_ACCESS_TOKEN: !Ref ExpoAccessToken
+
+  # An alert that failed is tried once more, and not after it has gone stale.
+  AlertPushRetries:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref AlertPushFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 1
+      MaximumEventAgeInSeconds: 300
+
+  # Runs beside the existing rule that writes alerts to SmartSentryEvents.
+  AlertPushRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: SmartSentry_Alert_Push
+      TopicRulePayload:
+        Description: Push every alert to the registered phones
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: !Sub "SELECT * FROM '${AlertTopic}'"
+        RuleDisabled: false
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt AlertPushFunction.Arn
+
+  AlertPushRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertPushFunction
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceArn: !GetAtt AlertPushRule.Arn
+
+  # ── Board dropped off -> shadow says Offline ───────────────────
+  PresenceLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /smart-sentry/presence
+      RetentionInDays: 30
+
+  PresenceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: presence
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt PresenceLogGroup.Arn
+              - Effect: Allow
+                Action:
+                  - iot:GetThingShadow
+                  - iot:UpdateThingShadow
+                Resource: !Sub arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:thing/${ThingName}
+
+  PresenceFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Marks the Smart Sentry board Offline in its shadow when it disconnects
+      Runtime: nodejs22.x
+      Handler: index.presenceHandler
+      Code: lambda/
+      Role: !GetAtt PresenceRole.Arn
+      Timeout: 15
+      MemorySize: 256
+      LoggingConfig:
+        LogGroup: !Ref PresenceLogGroup
+      Environment:
+        Variables:
+          THING_NAME: !Ref ThingName
+
+  PresenceRule:
+    Type: AWS::IoT::TopicRule
+    Properties:
+      RuleName: SmartSentry_Device_Offline
+      TopicRulePayload:
+        Description: The board disconnected from AWS IoT
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: !Sub "SELECT * FROM '$aws/events/presence/disconnected/${ThingName}'"
+        RuleDisabled: false
+        Actions:
+          - Lambda:
+              FunctionArn: !GetAtt PresenceFunction.Arn
+
+  PresenceRulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PresenceFunction
+      Action: lambda:InvokeFunction
+      Principal: iot.amazonaws.com
+      SourceArn: !GetAtt PresenceRule.Arn
+
+Outputs:
+  PushTokensTable:
+    Value: !Ref PushTokensTable
+  AlertPushFunction:
+    Value: !Ref AlertPushFunction
+  AlertPushLogs:
+    Value: !Ref AlertPushLogGroup
+  PresenceFunction:
+    Value: !Ref PresenceFunction

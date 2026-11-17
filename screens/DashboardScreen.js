@@ -1,62 +1,116 @@
 /**
  * DashboardScreen.js
- * 
- * The main UI for Smart Sentry.
- * Subscribes to the AWS IoT Core MQTT topic 'sentry/alerts' for real-time alerts.
- * Subscribes to the ESP32 AWS IoT Device Shadow to display Online/Offline hardware status.
+ *
+ * The main screen: what the sentry is doing now, the latest alert, and its
+ * controls.
+ *
+ * Subscribes to the AWS IoT Core MQTT topic 'sentry/alerts' for live alerts
+ * and to the board's device shadow for its state. Controls write the shadow's
+ * desired state; the board reads it (Smart_Sentry_Model/docs/AWS_IOT.md):
+ *   systemArmed  true | false               arms and disarms cloud alerts
+ *   loudAlarm    'sustained' | 'any' | 'off'  the loud-sound alarm
+ * Push notifications are a setting of this phone, not of the board (lib/push.js).
  */
 
 import { CONNECTION_STATE_CHANGE, ConnectionState, PubSub } from '@aws-amplify/pubsub';
 import { fetchAuthSession } from 'aws-amplify/auth';
 import { Hub } from 'aws-amplify/utils';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Alert,
+  Animated,
+  AppState,
+  Linking,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Switch,
+  Text,
+  View,
+} from 'react-native';
+
+import SegmentedControl from '../components/SegmentedControl';
+import { ALERT_TOPIC, AWS_REGION, IOT_ENDPOINT, SHADOW_TOPIC } from '../config';
+import {
+  LOUD_ALARM_DEFAULT,
+  LOUD_ALARM_OPTIONS,
+  describeAlert,
+  formatDay,
+  formatTime,
+  isLoudAlarmSetting,
+} from '../lib/alerts';
+import { disablePush, enablePush, syncPush } from '../lib/push';
+import { colors, kindColors, mono } from '../theme';
 
 const pubsub = new PubSub({
-  region: process.env.EXPO_PUBLIC_AWS_REGION,
-  endpoint: `wss://${process.env.EXPO_PUBLIC_IOT_ENDPOINT}/mqtt`
+  region: AWS_REGION,
+  endpoint: `wss://${IOT_ENDPOINT}/mqtt`,
 });
 
-const DashboardScreen = () => {
+const isConnected = (state) =>
+  state === ConnectionState.Connected || state === ConnectionState.ConnectedPendingKeepAlive;
+
+const requestShadow = () =>
+  pubsub
+    .publish({ topics: `${SHADOW_TOPIC}/get`, message: {} })
+    .catch((err) => console.warn('Shadow get failed:', err));
+
+const DashboardScreen = ({ navigation }) => {
   const [isReady, setIsReady] = useState(false);
   const [mqttState, setMqttState] = useState(ConnectionState.Disconnected);
   const mqttStateRef = useRef(ConnectionState.Disconnected);
   const [deviceStatus, setDeviceStatus] = useState('Unknown');
   const [recentAlert, setRecentAlert] = useState(null);
-  
-  // UI Control states
-  const [isArmed, setIsArmed] = useState(true);
-  const [notificationsEnabled, setNotificationsEnabled] = useState(true);
-  const [soundProfilesEnabled, setSoundProfilesEnabled] = useState(false);
+
+  // Controls. isArmed and loudAlarm mirror the shadow's desired state;
+  // deviceArmed is what the board says it has applied.
+  const [isArmed, setIsArmed] = useState(false);
+  const [deviceArmed, setDeviceArmed] = useState(null);
+  const [loudAlarm, setLoudAlarm] = useState(LOUD_ALARM_DEFAULT);
+  const [pushEnabled, setPushEnabled] = useState(false);
+  const [pushBusy, setPushBusy] = useState(false);
+
   const [showDebug, setShowDebug] = useState(false);
   const [identityId, setIdentityId] = useState('');
   const [lastPublish, setLastPublish] = useState('none');
   const [lastShadow, setLastShadow] = useState('none');
-  
-  // Animation value for the flashing red banner
+
+  // Animation value for the flashing alert card
   const flashAnim = useRef(new Animated.Value(0)).current;
 
-  // Trigger a flashing animation when an alert is received
   const triggerFlash = () => {
     Animated.sequence([
       Animated.timing(flashAnim, { toValue: 1, duration: 200, useNativeDriver: false }),
       Animated.timing(flashAnim, { toValue: 0, duration: 200, useNativeDriver: false }),
       Animated.timing(flashAnim, { toValue: 1, duration: 200, useNativeDriver: false }),
-      Animated.timing(flashAnim, { toValue: 0, duration: 1000, useNativeDriver: false })
+      Animated.timing(flashAnim, { toValue: 0, duration: 1000, useNativeDriver: false }),
     ]).start();
   };
 
   useEffect(() => {
     let alertSub;
     let shadowSub;
+    let reconnectTimer;
 
     const hubListener = Hub.listen('pubsub', ({ payload }) => {
       if (payload.event === CONNECTION_STATE_CHANGE) {
         const nextState = payload.data.connectionState;
         console.log('MQTT connection state:', nextState);
+        const wasConnected = isConnected(mqttStateRef.current);
         mqttStateRef.current = nextState;
         setMqttState(nextState);
+        // After a reconnect the controls may be out of date: read the shadow again.
+        if (!wasConnected && isConnected(nextState)) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = setTimeout(requestShadow, 500);
+        }
       }
+    });
+
+    // Coming back to the app: the shadow may have changed while it was in the background.
+    const appStateSub = AppState.addEventListener('change', (state) => {
+      if (state === 'active' && isConnected(mqttStateRef.current)) requestShadow();
     });
 
     const setupSubscriptions = async () => {
@@ -68,11 +122,11 @@ const DashboardScreen = () => {
         console.log('MQTT using identity:', session.identityId);
         setIdentityId(session.identityId || '');
 
-        // 1. Subscribe to Real-Time Alerts topic ('sentry/alerts')
-        alertSub = pubsub.subscribe({ topics: 'sentry/alerts' }).subscribe({
+        // 1. Live alerts
+        alertSub = pubsub.subscribe({ topics: ALERT_TOPIC }).subscribe({
           next: (payload) => {
             console.log('Alert received via MQTT:', payload);
-            
+
             // Safely parse the payload regardless of how Amplify wraps it
             const alertData = payload?.value || payload?.data || payload || {};
             setRecentAlert(alertData);
@@ -81,6 +135,7 @@ const DashboardScreen = () => {
           error: (error) => console.error('Alert Subscription Error:', error),
         });
 
+        // 2. The board's shadow
         const applyShadow = (payload) => {
           console.log('Shadow payload:', payload);
           const data = payload?.value || payload?.data || payload || {};
@@ -88,51 +143,53 @@ const DashboardScreen = () => {
           const desired = data?.state?.desired || {};
           setLastShadow(JSON.stringify({ desired, reported }, null, 2));
 
-          if (reported.status) {
+          if (typeof reported.status === 'string') {
             setDeviceStatus(reported.status);
           }
+          if (typeof reported.systemArmed === 'boolean') {
+            setDeviceArmed(reported.systemArmed);
+          }
 
-          // Only keys in this message's desired state may move a switch.
+          // Only keys in this message's desired state may move a control.
           // A device report does not include desired, and must not flip the controls back.
           if (typeof desired.systemArmed === 'boolean') {
             setIsArmed(desired.systemArmed);
           }
-          if (typeof desired.pushNotifications === 'boolean') {
-            setNotificationsEnabled(desired.pushNotifications);
-          }
-          if (typeof desired.soundProfiles === 'boolean') {
-            setSoundProfilesEnabled(desired.soundProfiles);
+          if (isLoudAlarmSetting(desired.loudAlarm)) {
+            setLoudAlarm(desired.loudAlarm);
           }
         };
 
-        const shadowTopics = [
-          '$aws/things/SmartSentry_ESP32/shadow/update/accepted',
-          '$aws/things/SmartSentry_ESP32/shadow/get/accepted',
-        ];
-        shadowSub = pubsub.subscribe({ topics: shadowTopics }).subscribe({
-          next: applyShadow,
-          error: (error) => console.error('Shadow Subscription Error:', error),
-        });
+        shadowSub = pubsub
+          .subscribe({ topics: [`${SHADOW_TOPIC}/update/accepted`, `${SHADOW_TOPIC}/get/accepted`] })
+          .subscribe({
+            next: applyShadow,
+            error: (error) => console.error('Shadow Subscription Error:', error),
+          });
 
-        await pubsub.publish({
-          topics: '$aws/things/SmartSentry_ESP32/shadow/get',
-          message: {},
-        });
-
+        await requestShadow();
         setIsReady(true);
       } catch (err) {
         console.error('Failed to setup subscriptions:', err);
-        Alert.alert('Connection Error', 'Could not connect. Sign out and sign back in.');
+        Alert.alert('Connection Error', 'Could not connect to Smart Sentry. Sign out and sign back in.');
         setIsReady(true);
       }
     };
 
     setupSubscriptions();
 
+    // This phone's push registration
+    syncPush().then(({ enabled, problem }) => {
+      setPushEnabled(enabled);
+      if (problem) Alert.alert('Push notifications are off', problem.message);
+    });
+
     // Cleanup function runs on unmount to prevent memory leaks and dangling WebSockets
     return () => {
       console.log('Tearing down MQTT subscriptions');
       hubListener();
+      appStateSub.remove();
+      clearTimeout(reconnectTimer);
       if (alertSub) alertSub.unsubscribe();
       if (shadowSub) shadowSub.unsubscribe();
     };
@@ -141,126 +198,210 @@ const DashboardScreen = () => {
   if (!isReady) {
     return (
       <View style={[styles.container, styles.centerElements]}>
-        <ActivityIndicator size="large" color="#00ffcc" />
+        <ActivityIndicator size="large" color={colors.accent} />
         <Text style={styles.loadingText}>Connecting to Smart Sentry...</Text>
       </View>
     );
   }
 
-  // Interpolating background color for the flashing banner effect
-  const bannerBackgroundColor = flashAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['transparent', 'rgba(255, 0, 51, 0.8)'] // Flashing Red
-  });
-
-  // 2. Control the Hardware (Updating the Shadow)
-  const updateCloudSetting = async (key, newValue, setterCallback) => {
-    setterCallback(newValue); // Update the UI instantly
-    console.log(`Attempting to toggle ${key} to:`, newValue);
-
-    // Using the same device name from the subscription logic
-    const shadowTopic = '$aws/things/SmartSentry_ESP32/shadow/update';
-    const shadowPayload = {
-      state: {
-        desired: {
-          [key]: newValue
-        }
-      }
-    };
+  // Write one key of the shadow's desired state. The control moves at once and
+  // moves back if the cloud could not be reached.
+  const updateCloudSetting = async (key, newValue, previousValue, setterCallback) => {
+    setterCallback(newValue);
+    console.log(`Setting ${key} to:`, newValue);
 
     try {
-      if (mqttStateRef.current !== ConnectionState.Connected && mqttStateRef.current !== ConnectionState.ConnectedPendingKeepAlive) {
-        throw new Error('Not connected. Wait until the status says Connected, then try again.');
+      if (!isConnected(mqttStateRef.current)) {
+        throw new Error('Not connected.');
       }
-      // Blast the desired state up to the cloud (Amplify v6 Syntax)
-      await pubsub.publish({ topics: shadowTopic, message: shadowPayload });
+      await pubsub.publish({
+        topics: `${SHADOW_TOPIC}/update`,
+        message: { state: { desired: { [key]: newValue } } },
+      });
       setLastPublish(`${key}=${String(newValue)}`);
-      console.log('✅ Shadow Publish Success! Sent:', shadowPayload);
     } catch (error) {
-      console.error('❌ Shadow Publish Failed:', error);
-      Alert.alert("Network Error", `Failed to sync ${key} state with the cloud.`);
-      // Revert the slider if the cloud request fails
-      setterCallback(!newValue); 
+      console.error('Shadow publish failed:', error);
+      setterCallback(previousValue);
+      Alert.alert('Not saved', 'Could not reach Smart Sentry. Check your connection and try again.');
     }
   };
 
-  const toggleSystemArmed = (val) => updateCloudSetting('systemArmed', val, setIsArmed);
-  const toggleNotifications = (val) => updateCloudSetting('pushNotifications', val, setNotificationsEnabled);
-  const toggleSoundProfiles = (val) => updateCloudSetting('soundProfiles', val, setSoundProfilesEnabled);
+  const toggleSystemArmed = (value) => updateCloudSetting('systemArmed', value, isArmed, setIsArmed);
+  const changeLoudAlarm = (value) => updateCloudSetting('loudAlarm', value, loudAlarm, setLoudAlarm);
 
-  const appConnected = mqttState === ConnectionState.Connected || mqttState === ConnectionState.ConnectedPendingKeepAlive;
-  const hardwareLabel = deviceStatus.toLowerCase() === 'online'
-    ? 'Online'
-    : deviceStatus.toLowerCase() === 'offline'
-      ? 'Offline'
-      : 'Status unknown';
+  const togglePush = async (value) => {
+    setPushEnabled(value);
+    setPushBusy(true);
+    try {
+      if (value) await enablePush();
+      else await disablePush();
+    } catch (error) {
+      setPushEnabled(!value);
+      const message = error?.message || 'Something went wrong. Try again.';
+      if (error?.code === 'permission') {
+        Alert.alert('Notifications are off', message, [
+          { text: 'Not now', style: 'cancel' },
+          { text: 'Open Settings', onPress: () => Linking.openSettings() },
+        ]);
+      } else {
+        Alert.alert(value ? 'Could not turn on push notifications' : 'Could not turn off push notifications', message);
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const appConnected = isConnected(mqttState);
+  const status = deviceStatus.toLowerCase();
+  const deviceOnline = status === 'online';
+  const hardwareLabel = deviceOnline ? 'Online' : status === 'offline' ? 'Offline' : 'Unknown';
+
+  // The one line that says what is going on, most pressing first
+  let state;
+  if (!appConnected) {
+    state = { color: colors.warning, title: 'Reconnecting', body: 'No connection to the cloud. Controls are paused until it is back.' };
+  } else if (!deviceOnline) {
+    state = {
+      color: status === 'offline' ? colors.danger : colors.textFaint,
+      title: status === 'offline' ? 'Device offline' : 'Waiting for the device',
+      body: 'The sentry is not reporting. Check its power and Wi-Fi.',
+    };
+  } else if (!isArmed) {
+    state = { color: colors.textFaint, title: 'Disarmed', body: 'The sentry is on, but it sends no alerts.' };
+  } else if (deviceArmed !== true) {
+    state = { color: colors.warning, title: 'Arming', body: 'Waiting for the sentry to confirm.' };
+  } else {
+    state = { color: colors.accent, title: 'Armed', body: 'Listening for glass breaking, gunshots and alarms.' };
+  }
+
+  const alert = recentAlert ? describeAlert(recentAlert) : null;
+  const alertColors = alert ? kindColors[alert.kind] : null;
+  const loudHint = LOUD_ALARM_OPTIONS.find((option) => option.value === loudAlarm)?.hint;
 
   return (
-    <ScrollView
-      style={styles.container}
-      contentContainerStyle={styles.scrollContent}
-      showsVerticalScrollIndicator
-    >
-      <Pressable onPress={() => setRecentAlert(null)}>
-        <Animated.View style={[styles.alertBanner, { backgroundColor: bannerBackgroundColor }]}>
-          <Text style={styles.alertText}>
-            {recentAlert ? `⚠️ ALERT INTRUSION DETECTED: ${recentAlert.message || 'Unknown Object'}` : 'SYSTEM SECURE'}
-          </Text>
-          {recentAlert ? <Text style={styles.dismissText}>Tap to dismiss</Text> : null}
-        </Animated.View>
-      </Pressable>
-
-      <View style={styles.statusContainer}>
-        <View style={styles.statusRow}>
-          <View style={[styles.statusDot, { backgroundColor: appConnected ? '#00ffcc' : '#ffb020' }]} />
-          <View>
-            <Text style={styles.label}>Connection</Text>
-            <Text style={styles.statusText}>{appConnected ? 'Connected' : 'Not connected'}</Text>
+    <ScrollView style={styles.container} contentContainerStyle={styles.scrollContent}>
+      {/* What the sentry is doing */}
+      <View style={styles.card}>
+        <View style={styles.stateRow}>
+          <View style={[styles.stateRing, { borderColor: state.color }]}>
+            <View style={[styles.stateCore, { backgroundColor: state.color }]} />
+          </View>
+          <View style={styles.flex}>
+            <Text style={styles.stateTitle}>{state.title}</Text>
+            <Text style={styles.stateBody}>{state.body}</Text>
           </View>
         </View>
+
+        <View style={styles.divider} />
+
         <View style={styles.statusRow}>
-          <View style={[
-            styles.statusDot,
-            { backgroundColor: hardwareLabel === 'Online' ? '#00ffcc' : hardwareLabel === 'Offline' ? '#ff0033' : '#666' }
-          ]} />
-          <View>
+          <View style={styles.statusCell}>
+            <Text style={styles.label}>Connection</Text>
+            <View style={styles.statusValueRow}>
+              <View style={[styles.statusDot, { backgroundColor: appConnected ? colors.accent : colors.warning }]} />
+              <Text style={styles.statusText}>{appConnected ? 'Connected' : 'Not connected'}</Text>
+            </View>
+          </View>
+          <View style={styles.statusCell}>
             <Text style={styles.label}>Device</Text>
-            <Text style={styles.statusText}>{hardwareLabel}</Text>
+            <View style={styles.statusValueRow}>
+              <View
+                style={[
+                  styles.statusDot,
+                  { backgroundColor: deviceOnline ? colors.accent : status === 'offline' ? colors.danger : colors.textFaint },
+                ]}
+              />
+              <Text style={styles.statusText}>{hardwareLabel}</Text>
+            </View>
           </View>
         </View>
       </View>
 
-      {/* Control Panel */}
-      <View style={styles.controlPanel}>
-        <Text style={styles.controlPanelTitle}>System Controls</Text>
-        
+      {/* The latest live alert, until it is dismissed */}
+      {alert ? (
+        <Animated.View
+          style={[
+            styles.alertCard,
+            {
+              borderColor: alertColors.solid,
+              backgroundColor: flashAnim.interpolate({
+                inputRange: [0, 1],
+                outputRange: [alertColors.soft, alertColors.flash],
+              }),
+            },
+          ]}
+        >
+          <View style={styles.alertHeader}>
+            <Text style={[styles.alertKicker, { color: alertColors.solid }]}>
+              {alert.kind === 'threat' ? 'ALERT' : alert.kind === 'loud' ? 'LOUD SOUND' : 'NOTICE'}
+            </Text>
+            <Text style={styles.alertTime}>
+              {formatDay(alert.time)} {formatTime(alert.time)}
+            </Text>
+          </View>
+          <Text style={styles.alertTitle}>{alert.title}</Text>
+          {alert.details.length ? <Text style={styles.alertDetails}>{alert.details.join('  ·  ')}</Text> : null}
+          {alert.note ? <Text style={styles.alertNote}>{alert.note}</Text> : null}
+          <View style={styles.alertActions}>
+            <Pressable style={styles.alertButton} onPress={() => navigation.navigate('History')}>
+              <Text style={styles.alertButtonText}>Event log</Text>
+            </Pressable>
+            <Pressable style={styles.alertButton} onPress={() => setRecentAlert(null)}>
+              <Text style={styles.alertButtonText}>Dismiss</Text>
+            </Pressable>
+          </View>
+        </Animated.View>
+      ) : null}
+
+      {/* Controls */}
+      <Text style={styles.sectionTitle}>Controls</Text>
+      <View style={styles.card}>
         <View style={styles.controlRow}>
-          <Text style={styles.controlLabel}>System Armed</Text>
+          <View style={styles.flex}>
+            <Text style={styles.controlLabel}>Armed</Text>
+            <Text style={styles.controlHint}>Arm when the house is empty. Disarmed, no alerts are sent.</Text>
+          </View>
           <Switch
-            trackColor={{ false: '#333', true: '#00ffcc' }}
+            trackColor={{ false: colors.switchOff, true: colors.accent }}
             thumbColor={isArmed ? '#fff' : '#888'}
+            ios_backgroundColor={colors.switchOff}
             onValueChange={toggleSystemArmed}
             value={isArmed}
+            disabled={!appConnected}
+            accessibilityLabel="Armed"
           />
         </View>
 
-        <View style={styles.controlRow}>
-          <Text style={styles.controlLabel}>Push Notifications</Text>
-          <Switch
-            trackColor={{ false: '#333', true: '#00ffcc' }}
-            thumbColor={notificationsEnabled ? '#fff' : '#888'}
-            onValueChange={toggleNotifications}
-            value={notificationsEnabled}
-          />
-        </View>
+        <View style={styles.divider} />
+
+        <Text style={styles.controlLabel}>Loud sound alarm</Text>
+        <Text style={[styles.controlHint, styles.controlHintSpaced]}>
+          Alerts when the room gets much louder than normal, even if no threat is recognised.
+        </Text>
+        <SegmentedControl
+          options={LOUD_ALARM_OPTIONS}
+          value={loudAlarm}
+          onChange={changeLoudAlarm}
+          disabled={!appConnected}
+        />
+        {loudHint ? <Text style={styles.segmentHint}>{loudHint}</Text> : null}
+
+        <View style={styles.divider} />
 
         <View style={styles.controlRow}>
-          <Text style={styles.controlLabel}>Sound Profiles</Text>
+          <View style={styles.flex}>
+            <Text style={styles.controlLabel}>Push notifications</Text>
+            <Text style={styles.controlHint}>Send alerts to this phone, even when the app is closed.</Text>
+          </View>
+          {pushBusy ? <ActivityIndicator color={colors.accent} style={styles.controlSpinner} /> : null}
           <Switch
-            trackColor={{ false: '#333', true: '#00ffcc' }}
-            thumbColor={soundProfilesEnabled ? '#fff' : '#888'}
-            onValueChange={toggleSoundProfiles}
-            value={soundProfilesEnabled}
+            trackColor={{ false: colors.switchOff, true: colors.accent }}
+            thumbColor={pushEnabled ? '#fff' : '#888'}
+            ios_backgroundColor={colors.switchOff}
+            onValueChange={togglePush}
+            value={pushEnabled}
+            disabled={pushBusy}
+            accessibilityLabel="Push notifications"
           />
         </View>
       </View>
@@ -271,9 +412,10 @@ const DashboardScreen = () => {
       {showDebug ? (
         <View style={styles.debugBox}>
           <Text style={styles.debugLine}>MQTT: {mqttState}</Text>
-          <Text style={styles.debugLine}>Identity: {identityId || 'none'}</Text>
+          <Text style={styles.debugLine} selectable>Identity: {identityId || 'none'}</Text>
           <Text style={styles.debugLine}>Last publish: {lastPublish}</Text>
           <Text style={styles.debugLine}>Device raw: {deviceStatus}</Text>
+          <Text style={styles.debugLine}>Device armed: {String(deviceArmed)}</Text>
           <Text style={styles.debugLine}>Last shadow:</Text>
           <Text style={styles.debugJson}>{lastShadow}</Text>
         </View>
@@ -285,103 +427,196 @@ const DashboardScreen = () => {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#0a0a0a',
+    backgroundColor: colors.background,
   },
   scrollContent: {
-    padding: 20,
-    paddingBottom: 120,
+    padding: 16,
+    paddingBottom: 48,
   },
   centerElements: {
     justifyContent: 'center',
     alignItems: 'center',
   },
+  flex: {
+    flex: 1,
+  },
   loadingText: {
-    color: '#00ffcc',
+    color: colors.accent,
     marginTop: 15,
-    fontFamily: 'monospace',
+    fontFamily: mono,
   },
-  alertBanner: {
-    padding: 20,
-    borderRadius: 8,
+  card: {
+    backgroundColor: colors.card,
+    padding: 18,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#ff0033',
-    marginBottom: 30,
-    justifyContent: 'center',
+    borderColor: colors.border,
+  },
+  divider: {
+    height: 1,
+    backgroundColor: colors.border,
+    marginVertical: 16,
+  },
+  stateRow: {
+    flexDirection: 'row',
     alignItems: 'center',
+    gap: 16,
   },
-  alertText: {
-    color: '#ffffff',
-    fontSize: 16,
-    fontWeight: 'bold',
-    fontFamily: 'monospace',
-    textAlign: 'center',
+  stateRing: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    borderWidth: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
-  dismissText: {
-    color: '#aaa',
-    fontSize: 12,
-    marginTop: 8,
+  stateCore: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
   },
-  statusContainer: {
-    backgroundColor: '#141414',
-    padding: 20,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: '#222',
-    gap: 18,
+  stateTitle: {
+    color: colors.text,
+    fontSize: 26,
+    fontWeight: '700',
+  },
+  stateBody: {
+    color: colors.textMuted,
+    fontSize: 14,
+    lineHeight: 19,
+    marginTop: 2,
   },
   statusRow: {
     flexDirection: 'row',
-    alignItems: 'center',
+    gap: 16,
+  },
+  statusCell: {
+    flex: 1,
   },
   label: {
-    color: '#888',
-    fontSize: 13,
-    marginBottom: 4,
+    color: colors.textMuted,
+    fontSize: 12,
+    letterSpacing: 0.6,
+    marginBottom: 6,
     textTransform: 'uppercase',
+  },
+  statusValueRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
   },
   statusDot: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    marginRight: 10,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    marginRight: 8,
   },
   statusText: {
-    color: '#fff',
-    fontSize: 24,
+    color: colors.text,
+    fontSize: 17,
     fontWeight: '600',
   },
-  controlPanel: {
-    marginTop: 30,
-    backgroundColor: '#141414',
-    padding: 20,
-    borderRadius: 8,
+  alertCard: {
+    marginTop: 16,
+    padding: 18,
+    borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#222',
   },
-  controlPanelTitle: {
-    color: '#888',
-    fontSize: 14,
-    marginBottom: 15,
-    textTransform: 'uppercase',
-  },
-  controlRow: {
+  alertHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 15,
+    marginBottom: 6,
+  },
+  alertKicker: {
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 1,
+  },
+  alertTime: {
+    color: colors.textMuted,
+    fontSize: 13,
+  },
+  alertTitle: {
+    color: colors.text,
+    fontSize: 22,
+    fontWeight: '700',
+  },
+  alertDetails: {
+    color: colors.text,
+    fontSize: 14,
+    marginTop: 6,
+  },
+  alertNote: {
+    color: colors.textMuted,
+    fontSize: 14,
+    lineHeight: 19,
+    marginTop: 8,
+  },
+  alertActions: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 16,
+  },
+  alertButton: {
+    flex: 1,
+    minHeight: 42,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.25)',
+    backgroundColor: 'rgba(0, 0, 0, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  alertButtonText: {
+    color: colors.text,
+    fontSize: 15,
+    fontWeight: '600',
+  },
+  sectionTitle: {
+    color: colors.textMuted,
+    fontSize: 12,
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
+    marginTop: 28,
+    marginBottom: 10,
+    marginLeft: 4,
+  },
+  controlRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
   },
   controlLabel: {
-    color: '#fff',
+    color: colors.text,
     fontSize: 16,
-    fontWeight: '500',
+    fontWeight: '600',
+  },
+  controlHint: {
+    color: colors.textMuted,
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 3,
+  },
+  controlHintSpaced: {
+    marginBottom: 12,
+  },
+  controlSpinner: {
+    marginRight: 4,
+  },
+  segmentHint: {
+    color: colors.textMuted,
+    fontSize: 13,
+    lineHeight: 18,
+    marginTop: 10,
   },
   debugToggle: {
     marginTop: 24,
     alignSelf: 'flex-start',
     paddingVertical: 8,
+    paddingHorizontal: 4,
   },
   debugToggleText: {
-    color: '#666',
+    color: colors.textFaint,
     fontSize: 13,
   },
   debugBox: {
@@ -390,18 +625,18 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     backgroundColor: '#101010',
     borderWidth: 1,
-    borderColor: '#222',
+    borderColor: colors.border,
   },
   debugLine: {
-    color: '#8d8d8d',
+    color: colors.textMuted,
     fontSize: 12,
-    fontFamily: 'monospace',
+    fontFamily: mono,
     marginBottom: 6,
   },
   debugJson: {
-    color: '#8d8d8d',
+    color: colors.textMuted,
     fontSize: 11,
-    fontFamily: 'monospace',
+    fontFamily: mono,
   },
 });
 
